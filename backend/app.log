@@ -1,0 +1,54 @@
+2026-05-29 11:14:37,890 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=id&limit=1 "HTTP/2 200 OK"
+2026-05-29 17:46:58,952 [INFO] [app.api.chat] Client disconnected: k6mbya
+2026-05-29 17:47:03,221 [INFO] [app.api.chat] Client disconnected: xzhndwd
+2026-05-29 17:50:22,876 [INFO] [app.api.chat] Client disconnected: jylrb8
+2026-05-29 17:50:23,760 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 17:50:23,986 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=status "HTTP/2 200 OK"
+2026-05-29 17:50:24,172 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 12:48:31,048 [INFO] [app.api.chat] Client disconnected: b9dxz7
+2026-05-29 12:48:31,173 [INFO] [app.api.chat] Client disconnected: jr238
+2026-05-29 12:49:31,023 [INFO] [app.api.chat] Client disconnected: b9dxz7
+2026-05-29 12:49:31,413 [INFO] [app.api.chat] Client disconnected: 5acc5
+2026-05-29 12:49:37,517 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/embeddings "HTTP/1.1 200 OK"
+2026-05-29 12:49:38,205 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/rpc/match_kb_chunks "HTTP/2 200 OK"
+2026-05-29 12:49:49,195 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/chat "HTTP/1.1 200 OK"
+2026-05-29 12:50:16,560 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets "HTTP/2 201 Created"
+2026-05-29 12:52:15,533 [INFO] [app.api.chat] Client disconnected: 5acc5
+2026-05-29 12:52:15,534 [INFO] [app.api.chat] Client disconnected: jr238
+2026-05-29 14:21:12,518 [INFO] [app.api.chat] Client disconnected: fsz7d
+2026-05-29 14:21:28,048 [INFO] [app.api.chat] Client disconnected: j2xpba
+2026-05-29 14:21:28,905 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=id&limit=1 "HTTP/2 200 OK"
+2026-05-29 14:21:29,139 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:21:29,378 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/kb_chunks?select=url&limit=100 "HTTP/2 200 OK"
+2026-05-29 14:21:29,544 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=id&limit=1 "HTTP/2 200 OK"
+2026-05-29 14:21:29,811 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/kb_chunks?select=url&limit=100 "HTTP/2 200 OK"
+2026-05-29 14:21:29,980 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:21:49,313 [INFO] [app.api.chat] Client disconnected: s08f2
+2026-05-29 14:23:51,845 [INFO] [app.api.chat] Client disconnected: xxy57i
+2026-05-29 14:23:52,711 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=id&limit=1 "HTTP/2 200 OK"
+2026-05-29 14:23:52,915 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:23:53,132 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/kb_chunks?select=url&limit=100 "HTTP/2 200 OK"
+2026-05-29 14:23:53,316 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=id&limit=1 "HTTP/2 200 OK"
+2026-05-29 14:23:53,566 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:23:53,735 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/kb_chunks?select=url&limit=100 "HTTP/2 200 OK"
+2026-05-29 14:24:06,282 [INFO] [app.api.chat] Client disconnected: yhnuz
+2026-05-29 14:24:07,405 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=status "HTTP/2 200 OK"
+2026-05-29 14:24:07,573 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:24:07,734 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=status "HTTP/2 200 OK"
+2026-05-29 14:24:07,899 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:24:08,067 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=status "HTTP/2 200 OK"
+2026-05-29 14:24:08,229 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:24:08,409 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=status "HTTP/2 200 OK"
+2026-05-29 14:24:08,885 [INFO] [httpx] HTTP Request: GET https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets?select=%2A&order=created_at.desc "HTTP/2 200 OK"
+2026-05-29 14:24:28,930 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/chat "HTTP/1.1 200 OK"
+2026-05-29 14:24:41,750 [INFO] [app.api.chat] Client disconnected: f3w6r
+2026-05-29 15:04:40,344 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/embeddings "HTTP/1.1 200 OK"
+2026-05-29 15:04:41,637 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/rpc/match_kb_chunks "HTTP/2 200 OK"
+2026-05-29 15:04:47,876 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/chat "HTTP/1.1 200 OK"
+2026-05-29 15:05:03,930 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets "HTTP/2 201 Created"
+2026-05-29 15:05:12,328 [INFO] [app.api.chat] Client disconnected: 29v5c8
+2026-05-29 15:05:22,544 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/embeddings "HTTP/1.1 200 OK"
+2026-05-29 15:05:22,969 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/rpc/match_kb_chunks "HTTP/2 200 OK"
+2026-05-29 15:05:23,655 [INFO] [httpx] HTTP Request: POST http://ollama:11434/api/chat "HTTP/1.1 200 OK"
+2026-05-29 15:06:07,876 [INFO] [httpx] HTTP Request: POST https://qzrixkujqiihxvbxthkh.supabase.co/rest/v1/support_tickets "HTTP/2 201 Created"
+2026-05-29 15:06:09,729 [INFO] [app.api.chat] Client disconnected: v07h2b

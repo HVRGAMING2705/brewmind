@@ -1,0 +1,144 @@
+services:
+  backend:
+    build: 
+      context: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - BACKEND_HOST=${BACKEND_HOST:-0.0.0.0}
+      - BACKEND_PORT=${BACKEND_PORT:-8000}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ENVIRONMENT=${ENVIRONMENT:-dev}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}
+      - API_KEY_HEADER_NAME=${API_KEY_HEADER_NAME:-X-BC-AI-KEY}
+      - API_KEY=${API_KEY:-dev-local-key}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - DATABASE_URL=${DATABASE_URL}
+      - NOTION_TOKEN=${NOTION_TOKEN}
+      - NOTION_KB_DATABASE_ID=${NOTION_KB_DATABASE_ID}
+      - NOTION_REVIEW_DATABASE_ID=${NOTION_REVIEW_DATABASE_ID}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - NOTION_API_KEY=${NOTION_API_KEY}
+      - NOTION_DATABASE_ID=${NOTION_DATABASE_ID}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      - OLLAMA_CHAT_MODEL=${OLLAMA_CHAT_MODEL:-phi3:mini}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USERNAME=${SMTP_USERNAME}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - SMTP_FROM=${SMTP_FROM}
+      - SUPPORT_L2_EMAIL=${SUPPORT_L2_EMAIL}
+      - SUPPORT_L3_HOTLINE_WEBHOOK=${SUPPORT_L3_HOTLINE_WEBHOOK}
+      - SCRAPE_BASE_URL=${SCRAPE_BASE_URL}
+      - SCRAPE_ALLOWED_PATH_PREFIX=${SCRAPE_ALLOWED_PATH_PREFIX}
+    depends_on:
+      - redis
+      - ollama
+    volumes:
+      - ./backend:/app
+
+  worker:
+    build:
+      context: ./backend
+    command: celery -A app.workers.celery_app worker --loglevel=info
+    environment:
+      - BACKEND_HOST=${BACKEND_HOST:-0.0.0.0}
+      - BACKEND_PORT=${BACKEND_PORT:-8000}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ENVIRONMENT=${ENVIRONMENT:-dev}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000}
+      - API_KEY_HEADER_NAME=${API_KEY_HEADER_NAME:-X-BC-AI-KEY}
+      - API_KEY=${API_KEY:-dev-local-key}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - DATABASE_URL=${DATABASE_URL}
+      - NOTION_TOKEN=${NOTION_TOKEN}
+      - NOTION_KB_DATABASE_ID=${NOTION_KB_DATABASE_ID}
+      - NOTION_REVIEW_DATABASE_ID=${NOTION_REVIEW_DATABASE_ID}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - NOTION_API_KEY=${NOTION_API_KEY}
+      - NOTION_DATABASE_ID=${NOTION_DATABASE_ID}
+      - OLLAMA_BASE_URL=http://ollama:11434
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      - OLLAMA_CHAT_MODEL=${OLLAMA_CHAT_MODEL:-phi3:mini}
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - SMTP_HOST=${SMTP_HOST}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USERNAME=${SMTP_USERNAME}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+      - SMTP_FROM=${SMTP_FROM}
+      - SUPPORT_L2_EMAIL=${SUPPORT_L2_EMAIL}
+      - SUPPORT_L3_HOTLINE_WEBHOOK=${SUPPORT_L3_HOTLINE_WEBHOOK}
+      - SCRAPE_BASE_URL=${SCRAPE_BASE_URL}
+      - SCRAPE_ALLOWED_PATH_PREFIX=${SCRAPE_ALLOWED_PATH_PREFIX}
+    depends_on:
+      - redis
+      - backend
+      - ollama
+    volumes:
+      - ./backend:/app
+
+  scheduler:
+    build:
+      context: ./backend
+    command: celery -A app.workers.celery_app beat --loglevel=info
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - SUPABASE_KEY=${SUPABASE_KEY}
+      - NOTION_API_KEY=${NOTION_API_KEY}
+      - NOTION_DATABASE_ID=${NOTION_DATABASE_ID}
+      - DATABASE_URL=${DATABASE_URL}
+
+    depends_on:
+      - redis
+      - worker
+    volumes:
+      - ./backend:/app
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    # Note: For production, consider pulling models on start or baking into a custom image
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3001:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      - NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL:-ws://localhost:8000}
+      - NEXT_PUBLIC_ADMIN_EMAILS=${NEXT_PUBLIC_ADMIN_EMAILS}
+      - NEXT_PUBLIC_SUPABASE_URL=${SUPABASE_URL}
+      - NEXT_PUBLIC_SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}
+    depends_on:
+      - backend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+
+
+volumes:
+  ollama_data:

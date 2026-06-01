@@ -1,0 +1,883 @@
+Table of Contents
+Enterprise AI Support Ecosystem — Production Architecture
+Document type: Staff/Principal-level technical design document Audience: Engineering leadership, platform/infra teams, security, SRE, AI/ML engineers Status: Implementation-ready blueprint Scope: AI-native multi-tenant SaaS support platform — KB + AI Chat + Tooltips + Scraping + Status + Analytics
+1. Executive Architecture Summary
+We are designing a multi-tenant, AI-native, event-driven SaaS platform composed of six product surfaces (Knowledge Base, AI Chat, In-App Tooltips, Status Page, Scraping/Extraction Engine, Analytics) sitting on top of a shared platform plane (auth, tenancy, billing, observability, eventing, AI inference, retrieval).
+Architectural posture:
+Cloud-primary AWS, cloud-agnostic via Kubernetes (EKS) + Terraform + portable open-source data planes (Postgres, Kafka, OpenSearch, Qdrant). GCP/Azure mappings provided.
+Microservices decomposed by bounded context (Knowledge, Retrieval, Conversation, Crawl, Tenancy, Identity, Notification, Status, Analytics). ~14 services at MVP, ~22 at enterprise scale.
+Event-driven core on Kafka (MSK) / Redpanda, with synchronous gRPC for low-latency intra-service and HTTPS/JSON at the edge.
+AI/RAG plane with hybrid retrieval (BM25 + dense), cross-encoder reranking, model routing (Claude as primary reasoning model, smaller models for classification/extraction), and a dedicated evaluation harness.
+Data plane with Postgres (OLTP), Redis (cache/rate limiting), OpenSearch (lexical + log), Qdrant (vectors), S3 (blob), ClickHouse (analytics/OLAP), Neo4j optional (knowledge graph).
+Edge: Cloudflare (WAF, DDoS, CDN, Workers) + Vercel/Cloudflare Pages for docs site SSR/ISR.
+Tenant isolation: shared-everything with logical isolation by tenant_id at MVP → pooled-with-silo-tier at enterprise (dedicated DB instances, KMS keys, and inference quotas for Tier-1 customers).
+Compliance baseline: SOC2 Type II, GDPR, ISO 27001-ready from day one; HIPAA/FedRAMP optional via dedicated single-tenant deployments.
+Latency budgets (P95):
+Surface
+P95 target
+Notes
+KB article load
+150 ms
+Edge-cached, SSG/ISR
+KB search
+250 ms
+Hybrid retrieval + rerank
+AI Chat first token (TTFT)
+600 ms
+Includes retrieval
+AI Chat full answer
+4 s
+Streaming, 95% of answers
+Tooltip config fetch
+80 ms
+Edge KV, 60s TTL
+Status page load
+200 ms
+Static + WebSocket overlay
+Scrape job ack
+100 ms
+Async, job ID returned
+Availability SLOs: 99.95% control plane, 99.99% status page (independent infra), 99.9% AI chat (degraded fallback at 99.95%).
+2. Design Principles & Non-Functional Requirements
+AI-native, not AI-bolted. Retrieval, ranking, evaluation, and feedback loops are first-class. Every AI response carries a trace_id, retrieval_set, confidence_score, and eval_label_pending field.
+Eventually-consistent KB, strongly-consistent identity and billing. Postgres for what must be ACID; Kafka + projections everywhere else.
+Read-heavy, write-bursty. Optimize for 100:1 read:write on KB, 10:1 on chat, 1000:1 on status page. Caching is mandatory at every layer.
+Tenant isolation is a security boundary, not a UX concern. Every query, log line, and metric is tagged with tenant_id. Row-level security in Postgres, namespace-per-tenant in Qdrant collections.
+Idempotency everywhere. Every mutating API accepts Idempotency-Key. Every Kafka consumer is idempotent.
+Observability is non-negotiable. OpenTelemetry from the SDK to the database. Every cross-service call propagates W3C TraceContext.
+Build the moat, buy the commodity. Build: retrieval ranking, knowledge graph, scraping IR, evaluation. Buy: identity (WorkOS), email (Resend/SES), payments (Stripe), error tracking (Sentry).
+3. High-Level Architecture Diagram
+                            ┌──────────────────────────────────────────────────────────┐                            │                      EDGE / CLIENT                       │                            │  Browser · Mobile · Embedded Chat Widget · Tooltip SDK   │                            └──────────────────────┬───────────────────────────────────┘                                                   │  HTTPS / WSS                            ┌──────────────────────▼───────────────────────────────────┐                            │   Cloudflare (WAF · DDoS · Bot Mgmt · CDN · Workers)    │                            └──────────────────────┬───────────────────────────────────┘                                                   │                            ┌──────────────────────▼───────────────────────────────────┐                            │      API Gateway: Kong/Envoy on EKS · mTLS · JWT        │                            └─┬───────┬─────────┬──────────┬──────────┬───────┬────────┘                              │       │         │          │          │       │                ┌─────────────▼┐ ┌────▼────┐ ┌──▼─────┐ ┌──▼─────┐ ┌──▼────┐ ┌▼─────────┐                │   Identity   │ │ Tenant  │ │   KB   │ │ Search │ │ Chat  │ │ Tooltip  │                │ (WorkOS+svc) │ │  Svc    │ │ Service│ │ Service│ │Orches.│ │  Service │                └──────┬───────┘ └────┬────┘ └───┬────┘ └───┬────┘ └───┬───┘ └────┬─────┘                       │              │          │          │          │          │                       └──────────────┴──────────┴─────┬────┴──────────┴──────────┘                                                       │ gRPC mesh (Linkerd/Istio)                            ┌──────────────────────────▼─────────────────────────────┐                            │      Event Bus: Kafka (MSK) — topics, DLQs, schemas   │                            └─┬──────────┬─────────┬──────────┬─────────┬───────────┘                              │          │         │          │         │                  ┌───────────▼┐ ┌───────▼────┐ ┌──▼──────┐ ┌─▼──────┐ ┌▼─────────────┐                  │ Scraper    │ │ Embedder   │ │ Chunker │ │ Eval   │ │ Notification │                  │ Workers    │ │ Workers    │ │ Workers │ │ Worker │ │   Workers    │                  │ (Playwrgt) │ │ (Voyage/   │ │(LLM-aug)│ │        │ │ (SES/Resend) │                  │            │ │   Cohere)  │ │         │ │        │ │              │                  └─────┬──────┘ └─────┬──────┘ └────┬────┘ └────┬───┘ └──────┬───────┘                        │              │             │           │            │            ┌───────────▼──────────────▼─────────────▼───────────▼────────────▼───────┐            │                          DATA PLANE                                     │            │  Postgres(Aurora) · Redis(Elasticache) · OpenSearch · Qdrant · S3       │            │  ClickHouse · Neo4j(optional) · Kafka                                   │            └───────────────────────────────────────────────────────────────────────────┘                                            │            ┌───────────────────────────────▼──────────────────────────────────────────┐            │       AI INFERENCE PLANE                                                 │            │   Claude (Anthropic) · OpenAI(fallback) · Voyage(embed) · Local rerank   │            │   Model router · Prompt cache · Semantic cache · Cost guard              │            └───────────────────────────────────────────────────────────────────────────┘                                            │            ┌───────────────────────────────▼──────────────────────────────────────────┐            │   OBSERVABILITY:  OTEL Collector → Grafana/Datadog/Loki/Tempo/Prometheus │            │   SECURITY:       Vault · KMS · GuardDuty · WAF · SIEM (Panther/Wazuh)   │            │   CI/CD:          GitHub Actions → Argo CD → EKS                          │            └───────────────────────────────────────────────────────────────────────────┘
+4. Microservices Decomposition
+Services are decomposed by bounded context (DDD), not by entity. Each owns its data; no cross-service database access.
+Service
+Responsibility
+Sync API
+Events Emitted
+Events Consumed
+Datastore
+identity-svc
+Users, sessions, OIDC, MFA
+gRPC + REST
+user.created, session.*
+—
+Postgres
+tenant-svc
+Workspaces, plans, quotas
+gRPC
+tenant.*, plan.changed
+billing.*
+Postgres
+kb-svc
+Article CRUD, versions, workflows
+REST + gRPC
+article.published, .updated
+extraction.completed
+Postgres + S3
+search-svc
+Hybrid query, suggestions, zero-result log
+gRPC
+search.zero_result, search.clicked
+article.* (index)
+OpenSearch + Qdrant
+chat-orchestrator
+RAG, tool calls, streaming
+WebSocket + REST
+conversation.*, message.*
+kb.indexed
+Postgres + Redis
+tooltip-svc
+Config delivery, targeting
+REST (read-heavy)
+tooltip.shown, .dismissed
+flag.*
+Postgres + Redis + edge KV
+crawl-orchestrator
+Schedule, dedupe, monitor scrapes
+gRPC
+crawl.scheduled, .completed
+—
+Postgres
+crawl-worker
+Headless browse, screenshot, DOM
+(worker)
+page.captured
+crawl.scheduled
+S3
+extraction-svc
+DOM → semantic, OCR, chunk, embed
+(worker)
+extraction.completed
+page.captured
+S3 + Qdrant
+ticket-svc
+Tickets, SLA, escalation, handoff
+REST
+ticket.*, sla.breached
+conversation.escalated
+Postgres
+status-svc
+Components, incidents, subscribers
+REST + WS
+incident.*
+monitor.alerted
+Postgres
+monitor-svc
+Synthetic checks, ingest 3rd-party
+—
+monitor.alerted
+—
+TimescaleDB
+notification-svc
+Email/SMS/webhook fan-out
+gRPC
+notification.*
+incident.*, ticket.*
+Postgres + Redis
+analytics-svc
+Event ingest, aggregations
+REST
+—
+all *.event topics
+ClickHouse
+audit-svc
+Immutable audit log
+gRPC (write)
+—
+all auditable events
+Postgres + S3 (WORM)
+feature-flag-svc
+Flags, targeting (or buy: LaunchDarkly)
+REST
+flag.evaluated
+—
+Postgres + edge KV
+webhook-svc
+Outbound webhook delivery, retries
+gRPC
+—
+tenant-subscribed topics
+Postgres + Redis
+billing-svc
+Stripe sync, usage metering
+REST
+billing.*
+usage.metered
+Postgres
+Why this decomposition:
+search-svc and chat-orchestrator are split because chat has different scaling (long-lived WS, expensive LLM) than search (short, cheap, cacheable).
+crawl-orchestrator vs crawl-worker is a classic control plane / data plane split — the orchestrator is HA Postgres-backed; workers are stateless and horizontally scaled.
+audit-svc is separate so audit writes survive even when source services are degraded.
+5. Module 1 — Task-Oriented Knowledge Base
+5.1 Content Model
+Articles are organized by user intent ("I want to ___"), not by feature taxonomy. This is enforced in the content model itself:
+-- Postgres schema (simplified)CREATE TABLE kb_intent (  id              UUID PRIMARY KEY,  tenant_id       UUID NOT NULL,  slug            TEXT NOT NULL,            -- "export-data", "invite-teammate"  user_phrasing   TEXT NOT NULL,            -- "How do I export my data?"  parent_id       UUID REFERENCES kb_intent(id),  depth           SMALLINT NOT NULL,        -- 0=root, max 4  locale          TEXT NOT NULL DEFAULT 'en',  UNIQUE (tenant_id, slug, locale));CREATE TABLE kb_article (  id              UUID PRIMARY KEY,  tenant_id       UUID NOT NULL,  intent_id       UUID NOT NULL REFERENCES kb_intent(id),  slug            TEXT NOT NULL,  title           TEXT NOT NULL,  summary         TEXT,  body_mdx        TEXT NOT NULL,            -- MDX with custom components  body_plain      TEXT GENERATED ALWAYS AS (mdx_to_text(body_mdx)) STORED,  status          kb_status NOT NULL,       -- draft|review|published|archived  visibility      kb_visibility NOT NULL,   -- public|signed_in|plan_tier  min_plan        TEXT,                     -- for visibility=plan_tier  current_version BIGINT NOT NULL,  owner_id        UUID NOT NULL,  reviewer_id     UUID,  locale          TEXT NOT NULL,  source          TEXT NOT NULL,            -- human|ai_generated|scraped|imported  last_verified_at TIMESTAMPTZ,             -- staleness signal  read_time_sec   INT,  seo_title       TEXT,  seo_description TEXT,  canonical_url   TEXT,  schema_org_jsonld JSONB,  search_vector   TSVECTOR GENERATED ALWAYS AS (    setweight(to_tsvector('english', coalesce(title,'')), 'A') ||    setweight(to_tsvector('english', coalesce(summary,'')), 'B') ||    setweight(to_tsvector('english', coalesce(body_plain,'')), 'C')  ) STORED,  created_at      TIMESTAMPTZ DEFAULT now(),  updated_at      TIMESTAMPTZ DEFAULT now(),  published_at    TIMESTAMPTZ,  UNIQUE (tenant_id, slug, locale));CREATE INDEX kb_article_search_idx ON kb_article USING GIN(search_vector);CREATE INDEX kb_article_tenant_published ON kb_article(tenant_id, published_at DESC) WHERE status='published';CREATE TABLE kb_article_version (  article_id      UUID NOT NULL,  version         BIGINT NOT NULL,  body_mdx        TEXT NOT NULL,  diff_summary    TEXT,                     -- LLM-generated change summary  authored_by     UUID NOT NULL,  authored_at     TIMESTAMPTZ DEFAULT now(),  PRIMARY KEY (article_id, version));CREATE TABLE kb_article_tag (  article_id UUID, tag TEXT, source TEXT,   -- source: human|ai  PRIMARY KEY (article_id, tag));CREATE TABLE kb_article_link (                -- knowledge graph edges  from_article UUID, to_article UUID,  relation TEXT,                              -- prerequisite|next_step|see_also|alternative  strength REAL,                              -- 0..1 (auto-link confidence)  source TEXT,                                -- human|ai  PRIMARY KEY(from_article, to_article, relation));CREATE TABLE kb_zero_result (  id UUID PRIMARY KEY, tenant_id UUID, query TEXT,  user_id UUID, session_id UUID, locale TEXT,  occurred_at TIMESTAMPTZ DEFAULT now());
+Row-level security:
+ALTER TABLE kb_article ENABLE ROW LEVEL SECURITY;CREATE POLICY kb_tenant_isolation ON kb_article  USING (tenant_id = current_setting('app.tenant_id')::uuid);
+5.2 Search Architecture
+Hybrid retrieval = BM25 (OpenSearch) + dense (Qdrant) + cross-encoder rerank.
+   query ──► query understanding ──► [BM25 top-50]  ┐                  │                                  ├──► RRF fusion ──► top-25 ──► rerank ──► top-10                  └──► embed ──► [vector top-50]   ┘                                    │                                                                                          ▼                                                                                  diversity filter                                                                                          │                                                                                          ▼                                                                                   response + log
+Query understanding: spell correction (SymSpell), intent classification (small fine-tuned model — e.g., Claude Haiku or distilled BERT), language detect (fastText).
+BM25: OpenSearch with custom analyzers per locale, phrase_slop for forgiving matches, field boosts (title^4, summary^2, body^1).
+Dense: Qdrant collection per tenant (or namespace-by-tenant_id for small tenants), HNSW (m=16, ef_construct=200, ef_search=128 tuned per p95).
+Fusion: Reciprocal Rank Fusion (RRF, k=60) — robust, no score calibration needed.
+Rerank: Cohere rerank-3 or BGE-reranker-v2 self-hosted on a small GPU pool. Reranks top-25 → top-10. Latency budget: 80 ms.
+Diversity: MMR (λ=0.7) to avoid 5 near-duplicates.
+Why hybrid and not pure vector? Lexical recall on product names, error codes, SKUs, version numbers — these are exactly the queries support sees and where embeddings underperform. RRF gives us both.
+5.3 SEO Architecture
+Rendering: Next.js App Router with ISR (revalidate 60s for active articles, 24h for stable). Static export for fully public docs via output: export.
+Routing: /{locale}/docs/{intent-slug}/{article-slug} — short, intent-led URLs. Canonical URLs explicit; hreflang per locale.
+Structured data: Article, FAQPage, HowTo, BreadcrumbList, TechArticle JSON-LD injected from the schema_org_jsonld column.
+Sitemaps: Per-locale, segmented at 50k URLs, refreshed on every publish via Kafka article.published consumer.
+Core Web Vitals targets: LCP < 1.8s, INP < 200ms, CLS < 0.05. No client-side hydration for content; only chat widget hydrates.
+Internal linking: Auto-link service watches article.published, runs entity recognition, suggests cross-links → workflow item to author. Optional auto-apply for high-confidence matches.
+Zero-result loop: kb_zero_result → weekly digest → LLM proposes new articles → author approves.
+5.4 Authoring & Publishing Pipeline
+Author/AI ──► Draft (S3 preview, branch-like) ──► Review (peer + automated checks) ──► Publish ──► Indexers (kafka fan-out)                                                              │                                                              ├─► broken link check                                                              ├─► style/lint (Vale)                                                              ├─► PII scan (Presidio)                                                              ├─► readability score (Flesch)                                                              └─► fact-check vs source docs (LLM eval)
+Approval workflow modeled as a state machine in Postgres + Temporal for long-running orchestration.
+5.5 Stale-Content Detection
+Three signals combined into a staleness_score:
+Time decay: days_since_last_verified / verification_period_for_category.
+Source drift: for scraped/extracted articles, did the source page change materially? (DOM hash + LLM semantic diff.)
+Negative-feedback density: thumbs-down rate, zero-result attribution, chat fallback escalations referencing this article.
+Articles with staleness_score > 0.6 enter a re-verification queue.
+5.6 Multilingual Strategy
+Source-of-truth locale per article (usually en), with translations linked via article.translation_group_id.
+Translation pipeline: publish event → translation worker (DeepL primary, Claude for technical text + glossary enforcement) → review queue → publish translated version.
+Locale fallback chain at query time (fr-CA → fr → en), honored by both search and chat.
+5.7 Recommended Stack — Module 1
+Concern
+Choice
+Why
+Frontend (docs)
+Next.js 15 (App Router) on Vercel or Cloudflare Pages
+ISR, edge runtime, mature ecosystem
+Authoring
+Custom MDX editor; alt: TinaCMS for self-hosted, Sanity for managed
+MDX gives component-rich content
+Search lexical
+OpenSearch 2.x (AWS managed)
+BM25, multi-lingual analyzers, log unification
+Search vector
+Qdrant (self-hosted on EKS)
+Best perf/$ for our scale; namespacing; binary quantization
+Rerank
+Cohere rerank-3 (managed) or BGE-reranker (self-host)
+Quality; switch managed→self when volume justifies
+CDN
+Cloudflare
+Workers + KV + image opt + WAF in one
+Workflow engine
+Temporal
+Durable execution for publishing/translation pipelines
+6. Module 2 — Scraping & Knowledge Extraction Engine
+6.1 The Decision: Crawlee + Playwright + Firecrawl Hybrid
+Tool
+Use it for
+Don't use it for
+Crawlee (Apify)
+Our orchestration framework — queue, retries, proxy rotation, dedupe, session state
+Full SaaS dependency (run it self-hosted)
+Playwright
+The actual browser automation (JS-rendered apps, auth flows, screenshots, accessibility tree)
+High-volume static HTML (use HTTP client)
+Firecrawl
+Quick wins on public docs sites — markdown extraction out of the box
+Authenticated/in-product crawling, custom JS interaction
+Apify managed
+Fallback overflow when our cluster is saturated
+Steady-state — too expensive
+Puppeteer
+Not chosen. Playwright has better multi-browser, auto-wait, and stealth ecosystem.
+—
+Rationale: Crawlee + Playwright self-hosted gives us full control, anti-bot via Bright Data/Oxylabs proxies, and cost efficiency at scale. Firecrawl wraps a managed API around the public-doc happy path — we use it for "import HelpCenter X" one-off jobs to save 90% of the engineering time, then we own the persistence.
+6.2 Architecture
+┌─────────────────────────────────────────────────────────────────────────────┐│                       CRAWL ORCHESTRATOR (control plane)                   ││                                                                             ││  Source Registry  ──► Scheduler (cron/event)  ──► Job Planner               ││  (URLs, auth,         (Temporal workflows)         (per-domain rate,        ││   change polling)                                   politeness budget)       ││                                                                             │└────────────────────┬────────────────────────────────────────────────────────┘                     │ Kafka: crawl.scheduled (partitioned by domain)                     ▼┌─────────────────────────────────────────────────────────────────────────────┐│                   CRAWL WORKER POOL (data plane — stateless)                ││                                                                             ││  Playwright Worker (k8s deploy, KEDA-scaled on queue depth)                 ││    ├─ stealth profile, fingerprint randomization                            ││    ├─ proxy rotation (Bright Data / Oxylabs residential pool)               ││    ├─ session vault (encrypted cookies for authenticated targets)           ││    ├─ capture: DOM + ARIA tree + screenshot + HAR + network log             ││    └─► S3 raw bucket  +  Kafka: page.captured                               ││                                                                             │└────────────────────┬────────────────────────────────────────────────────────┘                     │ Kafka: page.captured                     ▼┌─────────────────────────────────────────────────────────────────────────────┐│                   EXTRACTION / IR PIPELINE                                  ││                                                                             ││  1. Content extraction (Readability + custom rules)                         ││  2. UI-element semantic graph (DOM → {buttons, forms, modals, nav})         ││  3. OCR on screenshots (Tesseract; Textract fallback for low-quality)       ││  4. Diff vs previous capture (DOM tree edit distance + visual SSIM)         ││  5. Workflow synthesis (LLM: given DOM seq → step-by-step doc)              ││  6. Chunking (semantic; 512-1024 tokens; preserves headings)                ││  7. Embedding (Voyage voyage-3 or Cohere embed-v4, batched)                 ││  8. Indexing (OpenSearch + Qdrant write-through)                            ││  9. Article draft generation (LLM) → KB authoring workflow                  ││                                                                             │└─────────────────────────────────────────────────────────────────────────────┘
+6.3 Anti-Bot, Politeness, and Compliance
+Robots.txt parsed and respected by default; tenant can override with attested authorization for their own surfaces.
+Rate limiting per (tenant_id, domain): token bucket in Redis. Default 1 req/s per domain, configurable.
+Crawl-delay honored. Per-domain crawl windows (e.g., off-peak for live SaaS dashboards).
+Fingerprint randomization via playwright-extra + stealth plugins. User-agent rotation from real device pools.
+Captcha handling: circuit-breaker — three solver attempts then human escalation; do not bulk-purchase solves.
+Audit: every fetch is logged with source_domain, purpose, tenant_id, auth_attested to audit-svc.
+6.4 UI Change Detection
+Three layers, fused into a change_significance score:
+DOM tree edit distance (Zhang-Shasha approximation) — structural.
+Visual SSIM on screenshots (skimage) — visual.
+LLM semantic diff on extracted text — meaning.
+significance > 0.4 → re-extract; > 0.7 → notify owner of affected articles; > 0.9 → auto-flag dependent KB articles as stale.
+6.5 Chunking Strategy
+Plain fixed-size chunking is wrong for product docs. We use a structure-aware chunker:
+Parse to DOM/AST.
+Split at H1/H2/H3 boundaries.
+If a section > 1024 tokens, split at H4/list/paragraph keeping a 64-token rolling overlap.
+If a section < 200 tokens, merge with previous if same heading-stack ancestor.
+Attach metadata: breadcrumbs, heading_path, source_url, last_modified.
+Chunks are stored in kb_chunk with (article_id, chunk_idx, text, embedding_id, token_count, heading_path).
+6.6 Worker Scaling & Failure Handling
+K8s Deployment with KEDA scaler on Kafka lag of crawl.scheduled. Min 2, max 200 pods.
+Browser-per-pod budget: 4 concurrent Playwright contexts/pod (mem-bound at ~3 GB each).
+Retries: exponential backoff 1s/4s/16s/64s; max 5 retries → DLQ.
+DLQ inspector UI for ops to triage failed crawls (auth expired, layout broken, captcha).
+Idempotency: job key = sha256(url + auth_profile + crawl_config_version). Duplicate jobs in flight are coalesced.
+7. Module 3 — Contextual In-Product Tooltips
+7.1 SDK Architecture
+Customer's app   └── @ourbrand/tooltips-sdk (~12 KB gzipped, zero deps, ESM)           │           ├── boot()  →  fetches config from edge (KV) by (tenant_id, app_version, user_role)           ├── identify(user, traits)           ├── track(event)              ──┐           ├── show / dismiss handlers   ──┤  batched POST → tooltip-svc           └── feature-flag eval (local) ──┘  every 5s or 50 events
+Bundle: Tree-shakeable. Core 12 KB. Optional UI 8 KB (consumers can bring their own UI).
+Loading: Async, non-blocking. Loads in requestIdleCallback if available.
+Config: Cloudflare KV (10 ms median read at edge) keyed by ${tenant}:${app_version}:${user_role_hash}. Server-side push refresh on tooltip changes via Kafka → KV updater.
+Targeting: Rule engine evaluated client-side from JSON config. Operators: equals, includes, regex, gte, seen_count, seen_after, journey_step. Sub-millisecond eval.
+Persistence of dismissals: Local: localStorage keyed by tooltip id. Server: PATCH user state for cross-device.
+Feature flag integration: SDK reads flags from same KV blob (we are a flag service for our own tooltips, or integrate LaunchDarkly).
+A/B testing: Variants in config, deterministic bucket hash on user_id. Outcomes streamed to analytics.
+7.2 Backend Architecture
+tooltip-svc is read-dominant. Writes (config updates) are rare and replicated to edge KV in <30s.
+Event ingest (tooltip.shown, .dismissed, .clicked, .completed) flows: SDK → edge worker → Kinesis Firehose (batching) → ClickHouse (raw) → dbt (aggregates).
+Latency target: config fetch P95 80 ms; event POST is fire-and-forget.
+7.3 Schema
+CREATE TABLE tooltip (  id UUID PRIMARY KEY,  tenant_id UUID NOT NULL,  name TEXT,  trigger JSONB,                  -- {type: 'page_match', selector: '...', when: 'on_view' }  target  JSONB,                  -- {selector: '...', position: 'bottom-end'}  content_mdx TEXT,  audience_rules JSONB,           -- {role: ['admin'], plan: 'pro', seen_count_lt: 1}  variants JSONB,                 -- A/B variants  status TEXT,                    -- draft|live|archived  start_at TIMESTAMPTZ, end_at TIMESTAMPTZ,  priority INT DEFAULT 0,  created_at TIMESTAMPTZ DEFAULT now());CREATE TABLE tooltip_user_state (  tenant_id UUID, user_id UUID, tooltip_id UUID,  shown_count INT DEFAULT 0,  dismissed_at TIMESTAMPTZ, completed_at TIMESTAMPTZ,  variant TEXT,  PRIMARY KEY (tenant_id, user_id, tooltip_id));
+8. Module 4 — AI Support Chat (Deep Dive)
+8.1 RAG Orchestration
+We chose custom orchestration over LangChain/LlamaIndex for production. Comparison:
+Framework
+Pros
+Cons
+Verdict
+LangChain
+Huge ecosystem, fast prototyping
+Heavyweight, leaky abstractions, churns rapidly, hard to debug in prod
+Use for prototyping only
+LlamaIndex
+Best indexing/retrieval primitives, query engines
+Strong on retrieval, weaker on agentic
+Adopt library-level pieces, not as a framework
+Semantic Kernel
+Good .NET / planning patterns
+Smaller ecosystem; awkward for Python/TS
+Skip
+Custom
+Full control, observable, testable
+More upfront code
+Chosen for orchestrator; pull in LlamaIndex retrievers + Anthropic SDK
+The orchestrator is ~2k LOC of TypeScript/Python wrapping the Anthropic Messages API with tool use, with explicit pipeline stages we can trace, version, and evaluate independently.
+8.2 Pipeline
+[ User message + session ctx ]         │         ▼ ┌───────────────────┐ │ 1. Pre-process    │  PII redact (Presidio), language detect, rate-limit (tenant+user) └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 2. Cache check    │  Semantic cache (Redis + sentence-embedding sim > 0.97) — return cached └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 3. Query rewrite  │  Claude Haiku: rewrite for retrieval (decontextualize from history) └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 4. Retrieval      │  Hybrid (BM25 + dense) → RRF → top-25 └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 5. Rerank         │  Cross-encoder → top-8 └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 6. Context build  │  Build prompt with system, tools, KB excerpts, user/session, journey └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 7. Model call     │  Claude (primary) — streaming, tool-use enabled └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 8. Tool loop      │  Tools: search_kb, get_user, get_billing, create_ticket, status_check, run_diag └─────────┬─────────┘           ▼ ┌───────────────────┐ │ 9. Post-process   │  Confidence scoring, hallucination check (citation-faithfulness), guardrails └─────────┬─────────┘           ▼ ┌───────────────────┐ │10. Stream to user │  + persist message + emit conversation.* events └───────────────────┘
+8.3 Context Window Management
+Hard budget: 60% of model context for retrieval, 20% for conversation history, 10% for tool definitions, 10% reserved for response.
+History compression: Sliding window of last 6 turns full; older turns summarized via Haiku into a "running summary" pinned at top.
+Prompt caching: Anthropic prompt caching enabled on the system prompt + tool definitions + tenant-pinned policies (static prefix). Typical 80–90% cost reduction on those tokens.
+8.4 Hallucination Mitigation
+Layered defenses:
+Retrieval-grounded prompting — the system prompt mandates "answer only from ; if not present, say you don't know."
+Citation requirement — model must emit <cite id="..."> tags. Post-process validates every claim sentence has a citation; sentences without citations are stripped (and a hallucination_stripped event logged).
+NLI faithfulness check — for high-stakes intents (billing, account changes), run a separate small-model entailment check: does the answer entail from retrieved docs?
+Tool calls instead of guessing — billing/account questions must use tools; the model is prompted that "you cannot know X without calling tool Y."
+Confidence scoring — composite of retrieval scores, NLI score, model logprobs (when available). confidence < 0.6 → preface with "I'm not certain, but..." or escalate.
+Escalation triggers — explicit keywords ("speak to human", "agent"), low confidence, repeated dissatisfaction (thumbs-down), or risk topics (security, GDPR request, refund > threshold) auto-create a ticket.
+8.5 Model Routing & Cost Optimization
+Intent classifier (small model)  ├─ greeting / chitchat       → cached canned response (no LLM)  ├─ factual / short           → Claude Haiku  ├─ multi-step reasoning      → Claude Sonnet (default)  ├─ complex / agentic / code  → Claude Opus  └─ failure / fallback        → OpenAI GPT-class model
+Semantic cache hit rate target: 25–35% (heavy long-tail in support).
+Prompt cache hit rate target: > 90% on static prefix.
+Streaming mandatory — TTFT user perception is what matters.
+8.6 Schema
+CREATE TABLE conversation (  id UUID PRIMARY KEY, tenant_id UUID NOT NULL,  user_id UUID, session_id UUID,  channel TEXT,                                -- web|mobile|email|slack  context JSONB,                               -- page, app_version, user_plan  status TEXT,                                 -- open|escalated|resolved|abandoned  assigned_agent UUID,  created_at TIMESTAMPTZ DEFAULT now(),  updated_at TIMESTAMPTZ DEFAULT now());CREATE TABLE message (  id UUID PRIMARY KEY, conversation_id UUID NOT NULL,  role TEXT,                                   -- user|assistant|tool|system  content_md TEXT,  tool_calls JSONB,  citations JSONB,                             -- [{article_id, chunk_idx, score}]  confidence REAL,  trace_id TEXT,                               -- joins to OTEL  latency_ms INT,  tokens_in INT, tokens_out INT,  model TEXT,  created_at TIMESTAMPTZ DEFAULT now());CREATE INDEX message_conv_idx ON message(conversation_id, created_at);
+8.7 Evaluation Harness
+This is the moat. Components:
+Golden set: 500–2000 (question, expected answer themes, must-cite-articles, must-not-say) per tenant + global.
+Online eval: every Nth conversation auto-graded by a separate "judge" model on dimensions: groundedness, helpfulness, tone, safety.
+Human-in-the-loop: sampled conversations sent to internal raters via Argilla / Label Studio.
+Regression gate in CI: PRs to prompts/retrieval cannot merge if golden set faithfulness drops > 2%.
+Metrics: groundedness@1, citation_precision, hallucination_rate, escalation_rate, resolution_rate@1.
+8.8 Human Handoff
+Conversation continues in same widget; agent gets the full transcript + AI's draft response + retrieved docs.
+SLA routing: by plan tier, topic, language, region. Routing engine = rule-based (priority queue) + ML scoring for difficulty.
+Co-pilot mode: agent sees AI suggestions inline; one-click accept/edit.
+Post-resolution loop: agent can mark "this should be a KB article" → drafts auto-generated → KB workflow.
+9. Module 5 — Public Status Page
+9.1 Why It's Independent
+The status page must survive an outage of the rest of the platform. Therefore it runs on:
+Separate AWS account (no IAM blast radius from main account)
+Separate region primary (e.g., main in us-east-1, status in us-west-2)
+Statically generated by default (Next.js export or Astro to S3 + Cloudflare)
+WebSocket overlay for real-time updates with SSE fallback and 10-second polling fallback-fallback
+9.2 Architecture
+External monitors  ──► monitor-svc ──► incident detection rules(synthetic, RUM,        │                       │ third-party pings)     ▼                       ▼                  TimescaleDB           incident drafted/auto-created                                                 │                                                 ▼                                           status-svc                                                 │                                ┌────────────────┼─────────────────┐                                ▼                ▼                 ▼                          static rebuild     notify-svc        WS broadcast                          (S3 + CDN)       (email/sms/         (read-only                                            webhook/Slack)      tier per tenant)
+9.3 Schema
+CREATE TABLE component (  id UUID PRIMARY KEY, tenant_id UUID,  name TEXT, group_name TEXT, region TEXT,  visibility TEXT,                       -- public|private  order_idx INT);CREATE TABLE incident (  id UUID PRIMARY KEY, tenant_id UUID,  title TEXT, severity TEXT,             -- minor|major|critical  status TEXT,                           -- investigating|identified|monitoring|resolved  impact TEXT,                           -- none|minor|major|critical  affected_components UUID[],  started_at TIMESTAMPTZ, resolved_at TIMESTAMPTZ,  postmortem_url TEXT);CREATE TABLE incident_update (  id UUID PRIMARY KEY, incident_id UUID,  message_md TEXT, status TEXT, posted_by UUID,  created_at TIMESTAMPTZ DEFAULT now());CREATE TABLE subscriber (  id UUID PRIMARY KEY, tenant_id UUID,  channel TEXT,                          -- email|sms|webhook|slack|rss  endpoint TEXT, components UUID[],      -- subscribe per-component  verified BOOLEAN, created_at TIMESTAMPTZ DEFAULT now());
+9.4 Build vs Buy
+Option
+Verdict
+Atlassian Statuspage
+Battle-tested but $$$, weak API/customization. Skip unless time-to-market dominates.
+BetterStack
+Good UX + uptime monitoring in one. Strong choice for early stage.
+OpenStatus
+Open-source, modern stack (Next.js, Drizzle). Good base if you fork/host.
+Build
+Justified when status page is a product surface for your tenants. Recommended at enterprise, especially if multi-tenant white-labeled status pages are a feature.
+Recommended path: start on BetterStack for our own infra; build the multi-tenant white-labelable status product offering as a Phase 2 deliverable.
+10. Cross-Cutting Architecture
+10.1 API Gateway
+Kong Gateway (OSS, Kubernetes ingress) on EKS. Plugins: JWT, rate-limit (Redis-backed), CORS, request transformer, OTEL, OPA for fine-grained authz.
+AWS API Gateway only for public webhook ingest endpoints (managed scaling). All else routes through Kong.
+Pattern: all public traffic → Cloudflare → Kong → service mesh (Linkerd) → service.
+10.2 Auth & Identity
+Buy: WorkOS for SSO/SAML/SCIM (B2B-grade out of the box). Auth0 alternative; we pick WorkOS for clean B2B model.
+JWT access tokens (15 min) + opaque refresh tokens (Redis-backed, 30 days). Asymmetric (EdDSA) — services verify via JWKS.
+MFA: TOTP + WebAuthn passkeys. SMS as fallback only.
+Session model: device-bound refresh tokens; revocation list in Redis with bloom-filter front.
+10.3 RBAC + Tenant Isolation
+Roles: Owner, Admin, Editor, Reviewer, Support Agent, Member, ReadOnly.
+Policy engine: OPA (Rego) for resource-level decisions; gateway and services consult OPA bundle (refreshed every 30s).
+Tenant isolation enforced at three layers:
+Network: every request has X-Tenant-Id from JWT (claim), injected into request context. Services reject unset tenant context.
+Database: Postgres RLS (current_setting('app.tenant_id')), Qdrant payload filter, OpenSearch document filter (alias-per-tenant for large tenants).
+Audit: every cross-tenant read is impossible by construction; any attempted leak triggers an audit alarm.
+10.4 Event Bus
+Kafka (MSK) primary. Alternative: Redpanda (Kafka-API compatible, simpler ops, single binary) — strong choice for new infra; choose by team familiarity.
+Topic naming: {domain}.{entity}.{event}.v{n} (e.g., kb.article.published.v1).
+Schema registry: Confluent or Apicurio. Avro or Protobuf, not JSON — schema evolution discipline is non-negotiable.
+Partitions: by tenant_id (most topics) for ordering per tenant; by article_id for indexing topics.
+Retention: 7 days standard; 30 days for audit-relevant topics; infinite for audit.* (tiered to S3 via Kafka tiered storage).
+DLQs per consumer group with redrive tooling.
+10.5 Caching Hierarchy
+Layer
+Tech
+TTL
+Purpose
+Browser
+HTTP cache, SW
+varies
+Static assets, doc HTML
+Edge
+Cloudflare CDN
+1h-24h
+Public docs, status page
+Edge KV
+Cloudflare KV
+60s
+Tooltip config, flags
+API
+Redis (Elasticache)
+60s-1h
+Hot reads (article by id, search results)
+Semantic
+Redis + embeddings
+24h
+Chat answer cache
+App
+LRU in-process
+30s
+Per-pod tenant config, OPA bundle
+DB
+Postgres shared buffers
+—
+Tuned to working set
+Cache invalidation: event-driven (article.published → purge keys). Never time-only on user-facing critical paths.
+10.6 Database Strategy
+Postgres (Aurora): primary OLTP. One cluster per environment; one logical DB per major bounded context (identity, kb, chat, status, audit). Reader endpoints for analytics-adjacent reads. PgBouncer for connection pooling.
+Redis: Elasticache, cluster mode enabled. Separate clusters for cache vs queues vs rate limits to avoid noisy neighbors.
+OpenSearch: dedicated cluster, hot-warm-cold tiering, 3 dedicated master nodes, ILM policies for log retention.
+Qdrant: self-hosted on EKS with persistent EBS gp3 volumes; collections per tenant (large) or namespaces (small).
+ClickHouse: ClickHouse Cloud or self-hosted; one cluster for analytics; sharded by (tenant_id, date).
+S3: lifecycle to Intelligent-Tiering → Glacier Deep Archive at 1 year.
+11. AI / RAG Architecture (Deep Dive)
+11.1 Embeddings
+Choice: Voyage voyage-3 (high quality, multilingual, 1024 dim) for content; voyage-code-3 for code snippets. Cohere embed-multilingual-v3 is a strong alternative. OpenAI text-embedding-3-large is the safe baseline.
+Dimension reduction: Matryoshka — store at 1024, query at 512 with calibrated cutover for cost.
+Refresh: re-embed on content change only; embedding model version pinned per index — index migrations are blue/green.
+11.2 Vector Index
+Qdrant with HNSW. Quantization: scalar (int8) by default; binary quantization for tier-3 cost optimization with reranking compensating for recall loss.
+Filtering: payload filters for tenant_id, locale, visibility, min_plan, freshness.
+Sharding: per-tenant collection above 100k vectors; namespaced single collection below.
+11.3 Prompt Architecture
+[System]  - Role/persona  - Tenant policy (tone, brand voice, banned topics)  - Safety boundaries  - Tool descriptions  - Output schema (citations required)[Tools]  - search_kb(query)  - get_user_context()  - get_billing(user_id)  - check_status(component)  - run_diagnostic(name)  - create_ticket(args)  - escalate_to_human(reason)[Conversation history]  - Compressed summary of older turns  - Last 6 turns verbatim[Current turn]  - Retrieved chunks (top-8 with metadata)  - User message
+All static portions (system + tools + tenant policy) are cached via Anthropic prompt caching. Dynamic portion (retrieval + history + user message) is the cache miss.
+11.4 Inference Optimization
+Streaming, always.
+Speculative tool calls: for predictable intents (status check, KB search), kick off tool calls in parallel with retrieval to mask latency.
+Response truncation hints: prompt asks for concise answers; cap max_tokens at 800 for default support.
+Cost guard: per-tenant per-day token budget tracked in Redis; soft warn at 80%, hard cap with degraded mode (Haiku-only) at 100%.
+12. SEO & Search Ranking
+12.1 Search Ranking Strategy
+Beyond hybrid retrieval, ranking signals fused at scoring time:
+Signal
+Weight
+Source
+BM25 score
+0.30
+OpenSearch
+Dense similarity
+0.25
+Qdrant
+Cross-encoder rerank
+0.20
+Cohere/BGE
+Article authority
+0.10
+Click-through rate × thumbs-up
+Freshness
+0.05
+(now - last_verified) decay
+Personalization
+0.05
+User plan, journey state
+Locale match
+0.05
+Hard filter or boost
+Weights learned via Learn-to-Rank (XGBoost on labeled clicks) once we have > 1M graded events.
+12.2 Knowledge Freshness System
+A scheduled job per night:
+Pulls articles with last_verified_at < now() - verification_period.
+For scraped articles, checks source change_significance.
+Cross-references with chat fallback rate per article (high fallback ⇒ stale candidate).
+Generates a "freshness queue" for owners.
+AI-suggested updates with diff preview, one-click apply.
+13. Observability
+13.1 Stack
+Traces: OpenTelemetry SDKs → OTEL Collector → Grafana Tempo (or Datadog if budget allows).
+Metrics: Prometheus scrape; high-cardinality metrics into VictoriaMetrics or Mimir.
+Logs: structured JSON → Vector → Loki (or OpenSearch). PII redaction at the agent.
+AI traces: custom spans for each RAG stage with attributes: retrieval.k, retrieval.recall_est, rerank.score_top1, model.name, tokens.in/out, confidence. Stored in dedicated index for AI analytics.
+Errors: Sentry (managed).
+Synthetic: Checkly or k6 cloud for user-journey checks every minute.
+13.2 Key SLIs/SLOs
+SLI
+SLO
+Window
+KB article render P95
+< 250 ms
+28 days
+Search P95
+< 250 ms
+28 days
+Chat TTFT P95
+< 700 ms
+28 days
+Chat completion P95
+< 4 s
+28 days
+API gateway availability
+99.95%
+30 days
+Status page availability
+99.99%
+30 days
+Crawl success rate
+> 97%
+7 days
+Hallucination rate (graded)
+< 1.5%
+7 days
+Error budgets enforced; PRs that risk budget burn require sign-off.
+14. Security & Compliance
+14.1 Posture
+Defense in depth: Cloudflare WAF + AWS WAF + Kong rate-limit + service-layer authz.
+Network: VPC with private subnets for data, public only for ALB. VPC endpoints to S3/Secrets Manager. No service has 0.0.0.0/0 egress without a proxy.
+Secrets: HashiCorp Vault (or AWS Secrets Manager) with rotation. No secrets in env vars at rest; injected at pod start via Vault Agent.
+Encryption: TLS 1.3 everywhere; KMS-managed CMKs per tenant for tier-1 (BYOK option for enterprise); envelope encryption for PII columns.
+PII handling: classification at ingest (Presidio); PII columns encrypted with separate keys; tokenization for analytics paths.
+14.2 Compliance
+SOC 2 Type II: Drata or Vanta for evidence collection from day one. All controls mapped to policies + automated checks.
+GDPR: DPA template; right-to-erasure workflow that fan-outs across all services (Kafka user.erasure_requested consumed by every PII-holding service); export workflow that aggregates user data into a signed ZIP.
+ISO 27001: policy framework, asset inventory, risk register, annual audit.
+HIPAA / FedRAMP: opt-in via dedicated single-tenant deployments — separate VPC, dedicated KMS, BAA.
+14.3 AppSec
+SAST: Semgrep, CodeQL on PRs.
+DAST: ZAP scheduled against staging.
+Dependency: Renovate + Snyk/OSV-Scanner.
+Container: Trivy on build, Falco at runtime.
+Bug bounty: HackerOne.
+15. Deployment & Infrastructure
+15.1 Kubernetes
+EKS with managed node groups. Separate node groups for: general (Graviton ARM), memory-heavy (crawlers, browsers), GPU (rerank, optional self-host embeddings).
+Service mesh: Linkerd (lightweight, easy mTLS, good ergonomics). Istio if we need richer policy (skip until needed).
+Ingress: Kong as ingress controller.
+Autoscaling: HPA on CPU + custom metrics; KEDA for queue-depth scaling on Kafka.
+Cluster autoscaler: Karpenter (faster, more efficient than CAS).
+GitOps: Argo CD; environments as folders; image tags pinned via Renovate.
+15.2 Multi-Region
+Active-active for stateless services; read-replicas for Postgres in secondary region; async event replication via Kafka MirrorMaker 2.
+Failover RTO: 15 min; RPO: < 1 min for OLTP, near-zero for events.
+Cell-based architecture at enterprise scale: shard tenants across cells; cells are independent failure domains.
+15.3 CI/CD
+PR opened ──► Lint + unit + SAST ──► PR preview env (per-PR namespace) ──► Review apps        │   PR merged        │        ▼  Build container ──► Sign (cosign) ──► Push to ECR ──► SBOM (Syft) ──► Vuln scan        │        ▼  Argo CD detects new tag ──► sync to staging ──► smoke tests ──► canary (5%) ──► auto-promote        │        ▼  Production rollout (progressive — Argo Rollouts) ──► automated rollback on SLO burn
+Branch strategy: trunk-based, feature flags for incomplete work.
+Release cadence: continuous deploy to staging; production multiple times daily via canary.
+Database migrations: Atlas or Sqitch; backwards-compatible, two-phase (expand/contract).
+16. Cost Optimization
+16.1 Major Cost Centers (typical share at $1M ARR scale)
+Center
+Share
+Optimization
+LLM inference
+35%
+Prompt cache, semantic cache, model routing, batch where async
+Vector + search infra
+15%
+Quantization, namespace-not-collection for small tenants
+Kubernetes compute
+20%
+Karpenter spot fleets for stateless; Graviton; right-size
+Data egress
+8%
+Cloudflare egress free; pin to one region where possible
+Observability
+12%
+Cardinality budgets; sample traces; tier logs by criticality
+Storage
+5%
+S3 Intelligent-Tiering; lifecycle policies
+Crawling proxies
+5%
+Residential only when needed; datacenter first
+16.2 Levers
+Spot for stateless workers (crawl, embedder) — 60–70% savings, tolerate interruption with idempotent jobs.
+Reserved Instances / Savings Plans for steady-state (Postgres, Redis, OpenSearch) — 30–50% savings on 1-year terms.
+Tiered storage for Kafka via MSK Tiered Storage — cuts retention storage by 10x.
+Egress trap awareness — keep cross-AZ chatty traffic minimal; use VPC endpoints; prefer Cloudflare R2 over S3 for egress-heavy assets.
+16.3 Indicative Monthly Cloud Cost Ranges
+Stage
+Tenants
+Approx MAU
+Estimated cloud bill
+MVP / early
+1–20
+10k
+8k
+Growth
+50–200
+100k
+50k
+Scale
+500–2000
+1M
+200k
+Enterprise
+2000+
+5M+
+600k
+LLM costs dominate beyond Growth; lever 1 (caching) is the single biggest determinant.
+17. Disaster Recovery & Resilience
+17.1 Backup Strategy
+System
+Frequency
+Retention
+Test
+Postgres (PITR)
+continuous WAL
+35 days
+Monthly restore drill
+S3
+versioning + cross-region rep
+indefinite (lifecycle)
+Quarterly
+OpenSearch
+snapshots to S3
+30 days
+Monthly
+Qdrant
+snapshots to S3
+14 days
+Monthly
+ClickHouse
+backups to S3
+30 days
+Quarterly
+Kafka
+tiered storage to S3
+per topic policy
+Replay drill quarterly
+17.2 Failure Modes & Mitigations
+Failure
+Detection
+Mitigation
+LLM provider down
+Latency / error rate alert
+Model router fails over to secondary (OpenAI/local)
+Vector DB partition
+Health check
+Hybrid query degrades to BM25-only with banner
+Embedding queue backed up
+Consumer lag SLO
+KEDA scales workers; backlog mode reduces indexing freshness, not availability
+Postgres primary down
+RDS event
+Aurora multi-AZ failover < 30 s
+Region failure
+Synthetic checks
+DNS failover to secondary region; documented runbook
+Tenant noisy-neighbor
+Per-tenant metrics
+Per-tenant rate limits + isolation pools for tier-1
+Bad prompt push
+Eval regression in CI
+Automatic rollback; canary at 5% with eval gate
+Auth provider outage
+Health check
+Cached JWTs continue working until TTL; refresh degraded with grace period
+18. Repo Structure
+Monorepo (Turborepo or Nx) recommended at this scale for cross-service refactors and shared types. Service ownership enforced via CODEOWNERS.
+/apps  /docs-site            # Next.js public KB renderer  /admin-portal         # Authoring, tenant admin, analytics  /widget-chat          # Embeddable chat widget  /widget-tooltip       # Embeddable tooltip SDK  /status-page          # Public status surface/services  /identity-svc  /tenant-svc  /kb-svc  /search-svc  /chat-orchestrator  /tooltip-svc  /crawl-orchestrator  /crawl-worker  /extraction-svc  /ticket-svc  /status-svc  /monitor-svc  /notification-svc  /analytics-svc  /audit-svc  /feature-flag-svc  /webhook-svc  /billing-svc/packages  /sdk-js               # Public TS SDK  /sdk-python           # Public Python SDK  /proto                # Protobuf / Avro schemas  /ui                   # Shared React components, design tokens  /eslint-config  /tsconfig  /telemetry            # OTEL wrappers  /policy               # OPA rego bundle source  /eval                 # AI evaluation harness, golden sets  /rag-lib              # Shared retrieval/rerank helpers  /chunker              # Structure-aware chunking/infra  /terraform            # IaC by environment  /helm                 # Charts per service  /argocd               # App manifests  /k8s                  # Raw kustomize bases/ops  /runbooks  /dashboards  /sli-slo  /chaos                # Chaos Mesh experiments
+19. Team Structure (Conway's Law Applied)
+Service boundaries above imply team boundaries. Suggested starting structure (~30 engineers) for Growth stage:
+Platform / Infra (5): EKS, CI/CD, observability, security, cost.
+Core Services (4): identity, tenant, billing, audit.
+Knowledge (5): KB service, search, indexing, SEO/docs site, authoring tools.
+AI (5): chat orchestrator, RAG library, evaluation, prompts, model ops.
+Scraping & Extraction (3): crawl orchestrator/workers, IR pipeline.
+In-Product (3): tooltip svc + SDK, widget, feature flags.
+Status & Reliability (2): status page, monitor, incident tooling.
+Analytics (2): ingest, ClickHouse models, dashboards.
+Support Ops (1): ticketing/escalation integration, agent console.
+A Staff Engineer / Architect sits cross-team; EM per pod; Director of Engineering above.
+20. Phased Roadmap
+Phase 0 — Foundations (Months 0–2)
+EKS cluster, GitOps, OTEL, auth (WorkOS), tenant svc, audit svc, CI/CD. Single-region. Public docs site skeleton (Next.js).
+Phase 1 — MVP (Months 2–6)
+KB service + authoring + hybrid search (OpenSearch + Qdrant).
+AI chat MVP: retrieval + Claude, single tenant config, no tools.
+Tooltip SDK + service: basic targeting + analytics.
+Status: BetterStack-hosted for our own infra.
+Scraping: Crawlee+Playwright for public docs import only.
+Phase 2 — Growth (Months 6–12)
+Multi-tenant hardening: RLS, OPA, KMS per tenant, quotas.
+AI tool use, ticket creation, human handoff, multilingual.
+Scraping: authenticated targets, UI-change detection, workflow synthesis.
+White-labelable status page product.
+Evaluation harness, online/offline AI eval.
+SOC 2 Type I.
+Phase 3 — Enterprise (Months 12–24)
+Multi-region, cell architecture, RTO 15 min.
+BYOK, VPC peering, single-tenant dedicated tier.
+Advanced analytics, LTR ranking model.
+SOC 2 Type II, ISO 27001, HIPAA option.
+Knowledge graph (Neo4j) for content relations + recommendations.
+21. Build vs Buy Matrix
+Capability
+Decision
+Rationale
+SSO / SAML / SCIM
+Buy (WorkOS)
+Commodity; massive surface; B2B-table-stakes
+Email delivery
+Buy (Resend or SES)
+Solved problem; deliverability matters
+Payments / billing
+Buy (Stripe + metered billing add-on)
+No edge
+Feature flags
+Buy or build small (LaunchDarkly vs in-house)
+Buy if any complexity beyond on/off; build only the tooltip-specific case
+Error monitoring
+Buy (Sentry)
+Commodity
+Status page (internal)
+Buy (BetterStack)
+Until we sell it as a feature
+Status page (product offering)
+Build
+Differentiator if multi-tenant white-label
+Search lexical
+OSS self-host (OpenSearch)
+Cost + control
+Vector DB
+OSS self-host (Qdrant)
+Cost + tenant isolation needs
+LLM
+Buy (Anthropic primary, OpenAI backup)
+No moat in training own
+Embeddings
+Buy (Voyage/Cohere)
+Same
+Reranker
+Buy managed → self-host at scale
+Crossover ~10M queries/mo
+Crawler framework
+OSS self-host (Crawlee + Playwright)
+Cost + control of auth flows
+Workflow orchestration
+OSS self-host (Temporal)
+Durable execution is core
+Observability
+Buy (Datadog) at MVP → OSS (Grafana stack) at scale
+Datadog speeds early days; rebuild at $20k/mo+ Datadog bill
+Auth
+Buy (WorkOS)
+See above
+RBAC / policy
+OSS (OPA)
+Industry standard
+Compliance program
+Buy (Drata/Vanta)
+Don't build a GRC platform
+22. End-to-End User Journeys
+22.1 Self-Serve User Resolves an Issue
+User on dashboard ──► hits issue ──► tooltip SDK already loaded   │   ▼Clicks "Get help" → widget opens, context auto-sent (page, user_id, plan, last 5 events)   │   ▼chat-orchestrator: retrieval (page-aware boost) → top-8 chunks → Claude streaming   │   ▼Answer with citations [KB#421, KB#103] — confidence 0.84   │   ▼User clicks citation → opens KB article in-widget → marks helpful → conversation logged resolved   │   ▼Events emitted: conversation.resolved, message.helpful → analytics, eval sample
+22.2 Authoring an Article from a Scrape
+Admin connects "Help center URL" → crawl-orchestrator schedules   │   ▼Workers fetch + screenshot → page.captured events   │   ▼extraction-svc: DOM clean → chunk → embed → article draft (LLM)   │   ▼Editor reviews draft in admin portal → tweaks → sends to peer review   │   ▼Automated checks (links, PII, style, fact-check) pass → publish   │   ▼article.published → index update → CDN purge → sitemap regenerate → SEO live in <60s
+22.3 Human Escalation
+AI confidence < 0.55 for 2 turns OR user types "agent"   │   ▼chat-orchestrator emits conversation.escalated → ticket-svc   │   ▼ticket-svc routes by (plan, language, topic, agent skills) → pushes to agent console   │   ▼Agent inherits transcript + AI suggestions + retrieved docs   │   ▼Resolution → AI summarizes ticket → "promote to KB?" workflow if novel
+22.4 Production Incident
+Synthetic check fails for /api/* in us-east-1 → monitor-svc → incident drafted   │   ▼On-call ack → posts update → incident.update.created   │   ▼notification-svc fan-out (email, SMS, webhook, Slack) — subscriber-scoped   │   ▼Public status page updates via WS broadcast + static re-render   │   ▼Chat: status-aware degradation — assistant tells affected users proactively   │   ▼Resolved → postmortem doc → linked from incident → eval loop on any related KB updates
+23. Production Risks & Mitigations
+Risk
+Likelihood
+Impact
+Mitigation
+LLM hallucination harms tenant trust
+M
+H
+Multi-layer faithfulness, citations required, NLI check, human review for high-stakes intents, explicit confidence display
+Vendor lock-in to one LLM
+M
+M
+Model router abstraction, eval harness portable, prompts in version control
+Cost spike from misuse / bot traffic
+M
+H
+Per-tenant token budgets, anomaly detection, WAF + rate limits
+Scraping target retaliates (block, legal)
+M
+M
+Robots compliance, tenant-attested authorization, proxy hygiene, polite limits
+Tenant data leak across boundaries
+L
+C
+RLS + OPA + audit + chaos tests asserting isolation
+Index drift → AI cites stale doc
+H
+M
+Freshness scoring, re-index on publish, version-pinned retrieval
+Vector DB scaling cliff
+M
+M
+Quantization, sharding strategy, planned migration to managed (Turbopuffer/Pinecone) at thresholds
+Status page outage during incident
+L
+C
+Independent account/region/stack; static-first
+GDPR right-to-erasure missed in some store
+M
+H
+Erasure event consumed by every PII-holding service; verification job audits completeness
+Single point of LLM provider failure
+M
+H
+Multi-provider with health-based routing, degraded "search-only" fallback
+Embedding model deprecation
+M
+H
+Versioned indexes, blue/green re-embed playbook
+Prompt injection from scraped content
+H
+H
+Strict separation of instructions vs data in prompt, content sanitization, output filters
+Browser worker memory leaks
+H
+M
+Per-job process isolation; recycle contexts every N jobs; OOM monitoring
+24. Recommended Open Source Components (Consolidated)
+Crawlee — crawler framework
+Playwright — browser automation
+Temporal — durable workflows
+Kong — API gateway
+Linkerd — service mesh
+OpenSearch — lexical search + logs
+Qdrant — vector DB
+OPA — policy
+Vault — secrets
+OpenTelemetry — instrumentation
+Grafana / Loki / Tempo / Mimir / Prometheus — observability
+ClickHouse — analytics
+Vector — log shipping
+Argo CD / Argo Rollouts — GitOps + progressive delivery
+Karpenter — node autoscaler
+KEDA — event-driven autoscaling
+Trivy / Falco / Semgrep — security
+Presidio — PII detection
+Atlas — DB migrations
+25. Recommended Managed Services (Consolidated)
+Anthropic Claude — primary LLM
+OpenAI — fallback LLM
+Voyage AI — embeddings
+Cohere — rerank (initially)
+WorkOS — identity / SSO
+Stripe — billing
+Sentry — error tracking
+Cloudflare — edge, WAF, CDN, KV
+AWS MSK / Aurora / Elasticache / S3 / ECR — managed data planes
+Datadog — observability (early)
+Drata / Vanta — compliance automation
+Resend / SES / Twilio — notifications
+BetterStack — internal status / uptime
+26. Closing — What to Build First
+If you walk away with one ordering:
+Identity, tenancy, audit, OTEL, GitOps — the boring foundation.
+KB service + hybrid search + docs site — the static moat.
+AI chat MVP with strict retrieval grounding, evaluation harness from day one.
+Scraping pipeline — start with public docs (Firecrawl quick wins) before tackling authenticated apps.
+Tooltip SDK — last among MVP pieces; depends on having content to surface.
+Status page — buy until it becomes a product.
+The evaluation harness, the freshness system, the tenant isolation primitives, and the prompt/retrieval observability are what separate a demo from a defensible enterprise platform — invest in them earlier than feels natural.
+End of document.

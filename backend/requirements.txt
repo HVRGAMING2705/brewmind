@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+pydantic[email]
+pydantic-settings
+supabase
+httpx
+celery
+redis
+sentence-transformers
+playwright
+asgiref
+ollama
+crawlee[playwright]
